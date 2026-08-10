@@ -10,6 +10,7 @@ dependencies = [
     "langchain-core>=1.4.0",
     "langgraph>=1.2.0",
     "pygithub>=2.9.1",
+    "pypdf>=6.15.0",
     "python-dotenv>=1.2.2",
     "streamlit>=1.57.0",
 ]
