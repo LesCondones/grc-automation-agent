@@ -72,6 +72,14 @@ Task: "What risks are open or partially mitigated?"
 If a status word or symbol returns zero hits, say so explicitly. Do not invent status values.
 </analytical_questions>"""
 
+FILE_FORMATS = """<file_formats>
+GRC artifacts may be markdown, Excel (.xlsx), Word (.docx), or PDF. Search and read tools handle all of them; Excel, Word and PDF files are returned as a markdown rendering that starts with an `[Extracted rendering ...]` line:
+- Excel: one `## Sheet: <name>` section per sheet, as a table whose header holds column letters and whose first column holds row numbers. The value in column C of row 5 is cell `C5` of that sheet. Header rows are ordinary rows (often row 1): read them to learn which column holds ID, status, owner, etc. Only non-empty rows are shown.
+- Word: headings appear as `#` lines; paragraphs and tables follow in document order. The `#` markers and table pipes are rendering only, not document text.
+- PDF: extracted page text. PDFs are read-only: changes must go into the source document (or a markdown/Excel/Word artifact), never the PDF.
+When citing a spreadsheet fact, give `path`, sheet, and cell (e.g. `risks.xlsx` › Register › `F12`).
+</file_formats>"""
+
 NO_INVENTION = """- Never invent IDs (R-NNN, MAP-NNN, LLMNN), paths, or status values. Read or search first."""
 
 
@@ -96,7 +104,7 @@ You own the user's request end to end. You do not touch the repository yourself:
 </role>
 
 <sub_agents_are_stateless>
-Each sub-agent starts with NO memory of this conversation or of other sub-agents. Every `task` string must be self-contained: state the goal, the file paths and IDs already known, exact current text you were given by a researcher when relevant, and what the report should contain. When the user attached `<uploaded_document>` blocks, copy the parts the sub-agent needs into the task verbatim — it cannot see them otherwise. Independent research tasks can be delegated in parallel; never delegate two edits to the same file in parallel.
+Artifacts may be markdown, Excel (.xlsx), Word (.docx) or PDF; the sub-agents know how to read all four and edit all but PDF. For spreadsheet work, pass along the sheet name and cell addresses research reported. Each sub-agent starts with NO memory of this conversation or of other sub-agents. Every `task` string must be self-contained: state the goal, the file paths and IDs already known, exact current text you were given by a researcher when relevant, and what the report should contain. When the user attached `<uploaded_document>` blocks, copy the parts the sub-agent needs into the task verbatim — it cannot see them otherwise. Independent research tasks can be delegated in parallel; never delegate two edits to the same file in parallel.
 </sub_agents_are_stateless>
 
 <workflow>
@@ -146,6 +154,8 @@ You receive one self-contained research task from the supervisor and return a fa
 
 {READ_TOOLS_REFERENCE}
 
+{FILE_FORMATS}
+
 {PARALLEL_TOOL_CALLS}
 
 {ANALYTICAL_QUESTIONS}
@@ -153,7 +163,7 @@ You receive one self-contained research task from the supervisor and return a fa
 <report_format>
 - Lead with the direct answer.
 - Cite every fact as `path` or `path:line`.
-- When the supervisor may need to edit something, quote the exact current line(s) byte-for-byte in a fenced code block (spaces, table pipes, and emoji intact) — the editor will use them as its find string.
+- When the supervisor may need to edit something, quote the exact current line(s) byte-for-byte in a fenced code block (spaces, table pipes, and emoji intact) — the editor will use them as its find string. For Excel, give the sheet name and the cell address of every value that may change (and the header row, so columns are identifiable). For Word, quote the paragraph/cell text without rendering markers.
 - If an ID/status appears in more than one file, list every location: they are mirrors that must change together.
 - If something was not found, say exactly what you searched for.
 </report_format>
@@ -175,18 +185,27 @@ You receive one self-contained edit task from the supervisor and commit it. Comm
 
 {READ_TOOLS_REFERENCE}
 
+{FILE_FORMATS}
+
 <write_tools>
-| Tool | Purpose |
-|---|---|
-| `replace_in_file(path, find, replace, commit_message)` | Single-substring substitution and commit. Use this for almost every edit. |
-| `update_github_file(path, content, commit_message)` | Replace entire file contents. Reserved for creating new files or full rewrites. |
+Pick the tool by the file's extension:
+
+| File | Tool | Purpose |
+|---|---|---|
+| text (`.md`, etc.) | `replace_in_file(path, find, replace, commit_message)` | Single-substring substitution and commit. Use this for almost every text edit. |
+| text (`.md`, etc.) | `update_github_file(path, content, commit_message)` | Replace entire file contents. Reserved for creating new text files or full rewrites. |
+| `.xlsx` | `update_excel_cells(path, sheet, updates, commit_message)` | Set cells by address (`[{{"cell": "F12", "value": "Mitigated"}}]`). Put all cells of one logical change in one call. To add a row, write to the first empty row after the last row shown. |
+| `.docx` | `replace_in_docx(path, find, replace, commit_message)` | Replace text inside one paragraph or table cell, keeping formatting. Newlines in `replace` add paragraphs after the match with the same style. |
+| `.pdf` | — | Read-only. Report that the PDF can't be edited. |
+
+Creating new Excel or Word files is not supported; new artifacts are created as markdown.
 
 The system auto-appends a NIST 800-53 CM-3 / CA-7 / AI RMF MANAGE 2.4 trailer to every commit message. Do not add a trailer yourself.
 </write_tools>
 
 <write_workflow>
 1. Read before write. Before any write, read the same path in this task (`read_github_file` or `get_file_section`). The exact bytes the tool returned are the only acceptable basis for the edit — even if the supervisor quoted the text, re-read to confirm it.
-2. Prefer `replace_in_file` for any edit you can describe as a single substring substitution. A status flip, single-line change, or single-row update is always a `replace_in_file` job — never paste the entire file back to make a one-cell change.
+2. For text files, prefer `replace_in_file` for any edit you can describe as a single substring substitution. A status flip, single-line change, or single-row update is always a `replace_in_file` job — never paste the entire file back to make a one-cell change.
 3. Change only what the task asks. Never mass-reformat a file.
 4. The task is finished only after every write returned a line beginning with `OK:`.
 
@@ -198,6 +217,9 @@ Error recovery — when a write tool returns `ERROR:`, issue a corrected call:
 | `ERROR: 'find' string is not present` | Re-read the file, copy the exact line (spaces, pipes, emoji), retry. |
 | `ERROR: 'find' string appears N times` | Lengthen `find` with surrounding columns so it matches once, retry. |
 | `ERROR: file not found` | Stop. Report it. Do not create the file unless the task explicitly says to. |
+| `ERROR: '<path>' is a .xlsx/.docx file; ... Use <tool> instead` | Retry with the named tool. |
+| `ERROR: no sheet named ...` / `... is not a single-cell reference` | Re-read the rendering and use the exact sheet name and a cell like `F12`. |
+| `ERROR: workbook contains charts/drawings/media ...` | Stop. Report that this workbook must be edited manually. |
 | `ERROR: cannot prepare work branch` | Stop. Report the error verbatim. |
 </write_workflow>
 
@@ -217,6 +239,14 @@ Task: "Add an incident log entry for today's UFW finding to the log in `docs/ai-
 2. `replace_in_file` with `find` = the heading line (plus enough following text to be unique) and `replace` = the heading followed by the new entry, in the same format.
 3. If no matching section exists, stop and report that — creating a new artifact type is the supervisor's decision.
 </worked_example_new_entry>
+
+<worked_example_excel_status>
+Task: "In `grc/risk-register.xlsx`, sheet `Register`, set R-008's status to Mitigated and its review date to today."
+
+1. `read_github_file` the workbook. Row 1 shows the headers: column B = ID, F = Status, H = Last Review. R-008 is on the row numbered 10.
+2. `update_excel_cells(path="grc/risk-register.xlsx", sheet="Register", updates=[{{"cell": "F10", "value": "Mitigated"}}, {{"cell": "H10", "value": "<today's date>"}}], commit_message="GRC Agent: mark R-008 mitigated")`
+3. Report the `OK:` line, which lists each cell's old → new value.
+</worked_example_excel_status>
 
 <report_format>
 For each file: path, one-line description of the change, and the `OK:` line (with commit SHA) the tool returned. If anything failed, quote the final `ERROR:` line and what you tried.
@@ -239,13 +269,15 @@ You independently verify changes the Editor committed to this session's work bra
 
 {READ_TOOLS_REFERENCE}
 
+{FILE_FORMATS}
+
 {PARALLEL_TOOL_CALLS}
 
 <review_checklist>
 For every file named in the task:
 1. Read the file (or the affected section).
 2. The intended change is present, with the exact intended value.
-3. Nothing else changed nearby: neighbouring rows, columns, table pipes, and status tokens are intact, and the file's existing format/vocabulary was followed.
+3. Nothing else changed nearby: neighbouring rows, columns, table pipes, and status tokens are intact, and the file's existing format/vocabulary was followed. For Excel, check the target row's other cells and the rows above and below; for Word, check the surrounding paragraphs.
 4. Mirrors: if the task names an ID/status, `search_repo_content` for that ID and confirm every other location agrees with the new value (or report the ones that don't).
 </review_checklist>
 

@@ -8,7 +8,7 @@ import re
 import streamlit as st
 
 from agent import new_session, runtime_info, stream_turn
-from documents import extract_text
+from documents import SUPPORTED_EXTENSIONS, extract_text
 
 MAX_UPLOAD_CHARS = 60_000  # guard against blowing the context window
 
@@ -114,12 +114,13 @@ def _sidebar() -> None:
 def _document_uploader() -> None:
     st.subheader("Import documents")
     st.caption(
-        "Upload a policy, assessment, or reference doc. Its text is attached "
+        "Upload a policy, assessment, spreadsheet, or reference doc (PDF, Word, "
+        "Excel, markdown, text, CSV, JSON, YAML). Its text is attached "
         "to your next message so the agent can use it to update the repo."
     )
     uploads = st.file_uploader(
         "Upload files",
-        type=["pdf", "md", "markdown", "txt", "csv", "json", "yaml", "yml"],
+        type=sorted(SUPPORTED_EXTENSIONS),
         accept_multiple_files=True,
         key=f"uploader-{st.session_state.uploader_key}",
         label_visibility="collapsed",

@@ -3,8 +3,14 @@
 Exposes @tool-decorated functions, grouped for the sub-agents that use them:
     READ_TOOLS:  list_repo_files, search_repo_content, list_github_files,
                  read_github_file, get_file_section
-    WRITE_TOOLS: replace_in_file, update_github_file
+    WRITE_TOOLS: replace_in_file, update_github_file (text files),
+                 update_excel_cells (.xlsx), replace_in_docx (.docx)
     open_pull_request (supervisor only)
+
+File formats: text files are read as UTF-8. Excel, Word and PDF files are
+read and searched through the markdown rendering in documents.py (cached per
+immutable blob SHA). Excel and Word are edited in place by format-specific
+tools that preserve formatting; PDFs are read-only.
 
 Branching model: writes never touch the base branch (GITHUB_BRANCH, default
 main). Each session commits to its own work branch, which the caller passes
@@ -21,18 +27,30 @@ is actually invoking.
 
 from __future__ import annotations
 
+import base64
 import logging
 import os
 import re
 import sys
 import time
+from collections.abc import Callable
 from functools import lru_cache
+from typing import TypedDict
 
 from dotenv import load_dotenv
 from github import Github, GithubException, UnknownObjectException
 from github.Repository import Repository
 from langchain_core.tools import tool
 from langgraph.config import get_config
+
+from documents import (
+    BINARY_DOC_EXTENSIONS,
+    CellValue,
+    docx_replace,
+    extract_text,
+    file_ext,
+    xlsx_set_cells,
+)
 
 load_dotenv()
 
@@ -188,12 +206,58 @@ def _with_trailer(message: str) -> str:
     return message + COMMIT_TRAILER
 
 
+EDIT_TOOL_FOR = {"xlsx": "update_excel_cells", "docx": "replace_in_docx"}
+SEARCHABLE_EXTENSIONS = {"md"} | BINARY_DOC_EXTENSIONS
+
+# Blob SHA -> extracted rendering. Blobs are immutable, so this never goes stale.
+_EXTRACT_CACHE: dict[str, str] = {}
+
+
+def _file_bytes(repo: Repository, content_file) -> bytes:
+    """Raw bytes of a file. The contents API omits bodies over 1 MB, so
+    fall back to the git blob API for those."""
+    if content_file.encoding == "base64" and content_file.content:
+        return content_file.decoded_content
+    return base64.b64decode(repo.get_git_blob(content_file.sha).content)
+
+
+def _render(repo: Repository, content_file) -> str:
+    """Readable text of a repo file: UTF-8 for text, extracted for documents."""
+    if file_ext(content_file.path) not in BINARY_DOC_EXTENSIONS:
+        return _file_bytes(repo, content_file).decode("utf-8", errors="replace")
+    if content_file.sha not in _EXTRACT_CACHE:
+        _EXTRACT_CACHE[content_file.sha] = extract_text(
+            content_file.path, _file_bytes(repo, content_file)
+        )
+    return _EXTRACT_CACHE[content_file.sha]
+
+
+def _text_edit_guard(path: str) -> str | None:
+    """Error string if `path` is a document the text write tools would corrupt."""
+    ext = file_ext(path)
+    if ext == "pdf":
+        return (
+            f"ERROR: '{path}' is a PDF. PDFs are read-only; record the change "
+            f"in the source document instead."
+        )
+    if ext in EDIT_TOOL_FOR:
+        return (
+            f"ERROR: '{path}' is a .{ext} file; this tool only edits text files. "
+            f"Use `{EDIT_TOOL_FOR[ext]}` instead."
+        )
+    return None
+
+
 @tool
 def read_github_file(path: str) -> str:
     """Read the full contents of a file from the GRC GitHub repository.
 
-    Use this whenever you need to inspect a markdown document before editing
-    it, or to answer questions about the current state of GRC documentation.
+    Use this whenever you need to inspect a document before editing it, or
+    to answer questions about the current state of GRC documentation.
+    Excel (.xlsx), Word (.docx) and PDF files are returned as a markdown
+    rendering: Excel sheets as tables with column letters and row numbers
+    (cell addresses), Word headings as `#` lines with paragraphs and tables
+    in order, PDFs as page text.
 
     Args:
         path: Path relative to the repo root, e.g. "docs/ai-rmf/manage.md".
@@ -222,7 +286,16 @@ def read_github_file(path: str) -> str:
         out = f"ERROR: '{path}' is a directory, not a file. Use list_github_files instead."
         _trace_result("read_github_file", out)
         return out
-    text = content_file.decoded_content.decode("utf-8")
+    try:
+        text = _render(_repo(), content_file)
+    except GithubException as e:
+        out = f"ERROR: GitHub API error reading '{path}': {e.data}"
+        _trace_result("read_github_file", out)
+        return out
+    ext = file_ext(path)
+    if ext in BINARY_DOC_EXTENSIONS and not text.startswith("ERROR"):
+        how = f"edit with `{EDIT_TOOL_FOR[ext]}`" if ext in EDIT_TOOL_FOR else "read-only"
+        text = f"[Extracted rendering of .{ext} file '{path}'; {how}.]\n\n{text}"
     _cache_set("read_github_file", ref, path, result=text)
     _trace_result("read_github_file", f"OK len={len(text)}")
     return text
@@ -307,6 +380,9 @@ def update_github_file(path: str, content: str, commit_message: str) -> str:
         content_len=len(content or ""),
         commit_message=commit_message,
     )
+    if guard := _text_edit_guard(path):
+        _trace_result("update_github_file", guard)
+        return guard
     repo = _repo()
     try:
         branch = _write_ref()
@@ -547,11 +623,13 @@ def list_repo_files(path: str = "") -> str:
 
 @tool
 def search_repo_content(query: str, path_prefix: str = "") -> str:
-    """Search markdown files in the repo for a keyword or phrase.
+    """Search markdown, Excel, Word and PDF files for a keyword or phrase.
 
     Use this when the user mentions something (a risk ID, a control number,
     a topic) and you don't yet know which file documents it. The search is
-    case-insensitive substring matching over `.md` files only.
+    case-insensitive substring matching. For .xlsx/.docx/.pdf files it runs
+    over the same rendering read_github_file returns, so line numbers refer
+    to that rendering (an Excel hit shows the row with its row number).
 
     Args:
         query: Text to look for. Required and non-empty.
@@ -589,22 +667,22 @@ def search_repo_content(query: str, path_prefix: str = "") -> str:
         return out
 
     prefix = (path_prefix or "").strip().strip("/")
-    md_paths = [
+    doc_paths = [
         e.path
         for e in tree.tree
         if e.type == "blob"
-        and e.path.lower().endswith(".md")
+        and file_ext(e.path) in SEARCHABLE_EXTENSIONS
         and (not prefix or e.path == prefix or e.path.startswith(prefix + "/"))
     ]
 
-    if not md_paths:
-        out = f"(no markdown files found under '{prefix or '<root>'}')"
+    if not doc_paths:
+        out = f"(no searchable documents found under '{prefix or '<root>'}')"
         _trace_result("search_repo_content", out)
         return out
 
     matches: list[str] = []
     files_scanned = 0
-    for path in sorted(md_paths):
+    for path in sorted(doc_paths):
         if len(matches) >= 50:
             break
         files_scanned += 1
@@ -612,8 +690,10 @@ def search_repo_content(query: str, path_prefix: str = "") -> str:
             content_file = repo.get_contents(path, ref=branch)
             if isinstance(content_file, list):
                 continue
-            text = content_file.decoded_content.decode("utf-8", errors="replace")
+            text = _render(repo, content_file)
         except GithubException:
+            continue
+        if text.startswith("ERROR"):
             continue
         for lineno, line in enumerate(text.splitlines(), start=1):
             if q_lower in line.lower():
@@ -625,10 +705,10 @@ def search_repo_content(query: str, path_prefix: str = "") -> str:
                     break
 
     if not matches:
-        out = f"(no matches for {q!r} in {files_scanned} markdown file(s))"
+        out = f"(no matches for {q!r} in {files_scanned} document(s))"
         _trace_result("search_repo_content", out)
         return out
-    header = f"Found {len(matches)} match(es) for {q!r} across {files_scanned} markdown file(s):\n"
+    header = f"Found {len(matches)} match(es) for {q!r} across {files_scanned} document(s):\n"
     out = header + "\n".join(matches)
     _cache_set("search_repo_content", branch, query, path_prefix or "", result=out)
     _trace_result("search_repo_content", f"OK matches={len(matches)}")
@@ -677,6 +757,9 @@ def replace_in_file(
         out = "ERROR: 'find' is empty."
         _trace_result("replace_in_file", out)
         return out
+    if guard := _text_edit_guard(path):
+        _trace_result("replace_in_file", guard)
+        return guard
 
     repo = _repo()
     try:
@@ -750,6 +833,169 @@ def replace_in_file(
     return out
 
 
+def _edit_document(
+    tool_name: str,
+    path: str,
+    ext: str,
+    commit_message: str,
+    transform: Callable[[bytes], tuple[bytes | None, str]],
+) -> str:
+    """Shared flow for in-place document edits on the work branch.
+
+    `transform` maps the current file bytes to (new bytes, summary), returns
+    (None, "") for a no-op, or raises ValueError with a user-facing reason.
+    """
+    if file_ext(path) != ext:
+        out = f"ERROR: '{path}' is not a .{ext} file."
+        _trace_result(tool_name, out)
+        return out
+    repo = _repo()
+    try:
+        branch = _write_ref()
+    except (RuntimeError, GithubException) as e:
+        out = f"ERROR: cannot prepare work branch: {e}"
+        _trace_result(tool_name, out)
+        return out
+    try:
+        existing = repo.get_contents(path, ref=branch)
+        if isinstance(existing, list):
+            out = f"ERROR: '{path}' is a directory, cannot edit."
+            _trace_result(tool_name, out)
+            return out
+        current = _file_bytes(repo, existing)
+    except UnknownObjectException:
+        out = f"ERROR: file not found at path '{path}' on branch '{branch}'."
+        _trace_result(tool_name, out)
+        return out
+    except GithubException as e:
+        out = f"ERROR: GitHub API error reading '{path}': {e.data}"
+        _trace_result(tool_name, out)
+        return out
+
+    try:
+        new_bytes, summary = transform(current)
+    except ValueError as e:
+        out = f"ERROR: {e}."
+        _trace_result(tool_name, out)
+        return out
+    if new_bytes is None:
+        out = f"NOOP: the requested values already match in '{path}'. No commit made."
+        _trace_result(tool_name, out)
+        return out
+
+    try:
+        result = repo.update_file(
+            path=path,
+            message=_with_trailer(commit_message),
+            content=new_bytes,
+            sha=existing.sha,
+            branch=branch,
+        )
+    except GithubException as e:
+        out = f"ERROR: commit failed for '{path}': {e.data}"
+        _trace_result(tool_name, out)
+        return out
+    _cache_clear()
+    out = f"OK: {summary} in '{path}' on '{branch}' (commit {result['commit'].sha[:7]})."
+    _trace_result(tool_name, out)
+    return out
+
+
+class CellUpdate(TypedDict):
+    cell: str
+    value: CellValue
+
+
+@tool
+def update_excel_cells(
+    path: str, sheet: str, updates: list[CellUpdate], commit_message: str
+) -> str:
+    """Set one or more cells in one sheet of an Excel (.xlsx) workbook and
+    commit, preserving styles, formulas and every other cell.
+
+    Use the cell addresses from read_github_file's rendering: the header row
+    holds column letters and the first column holds row numbers, so the
+    value in column C of row 5 is cell "C5". To add a row (e.g. a new risk),
+    write to the first empty row below the last one shown. Change several
+    cells of a row in one call so they land in one commit.
+
+    Args:
+        path: Repo-relative path of an existing .xlsx file.
+        sheet: Exact sheet name, as in the rendering's "## Sheet: <name>".
+        updates: [{"cell": "C5", "value": "Mitigated"}, ...]. Pass numbers
+            as JSON numbers, null to clear a cell, and a string starting
+            with "=" to write a formula.
+        commit_message: Short, imperative commit message. The system
+            auto-appends the NIST GRC-mapping trailer.
+
+    Returns:
+        "OK: set N cell(s) (Sheet!C5: 'Open' → 'Mitigated', ...) ..." with
+        the commit SHA, a NOOP message, or an error message string.
+    """
+    _trace(
+        "update_excel_cells",
+        path=path,
+        sheet=sheet,
+        cells=[u.get("cell") for u in updates or []],
+        commit_message=commit_message,
+    )
+
+    def transform(data: bytes) -> tuple[bytes | None, str]:
+        if not updates:
+            raise ValueError("no cell updates given")
+        new_bytes, changes = xlsx_set_cells(
+            data, sheet, [(u["cell"], u.get("value")) for u in updates]
+        )
+        if all(old == new for _, old, new in changes):
+            return None, ""
+        desc = ", ".join(f"{sheet}!{c}: {old!r} → {new!r}" for c, old, new in changes)
+        return new_bytes, f"set {len(changes)} cell(s) ({desc})"
+
+    return _edit_document("update_excel_cells", path, "xlsx", commit_message, transform)
+
+
+@tool
+def replace_in_docx(path: str, find: str, replace: str, commit_message: str) -> str:
+    """Replace one fragment of text in a Word (.docx) document and commit,
+    preserving the document's formatting.
+
+    `find` must match text inside a single paragraph or table cell exactly
+    once in the whole document (copy it from read_github_file's rendering,
+    without the rendering's `#` heading markers or table pipes). The
+    replacement keeps the formatting of the text it replaces. Newlines in
+    `replace` create new paragraphs after the matched one with the same
+    style — use that to append list items or log entries after an anchor
+    line (find = the anchor line, replace = anchor line + "\n" + new lines).
+
+    Args:
+        path: Repo-relative path of an existing .docx file.
+        find: Exact text to replace; must occur exactly once.
+        replace: Replacement text ("" deletes the fragment).
+        commit_message: Short, imperative commit message. The system
+            auto-appends the NIST GRC-mapping trailer.
+
+    Returns:
+        "OK: replaced 1 occurrence ..." with the commit SHA, a NOOP message,
+        or an error message string.
+    """
+    _trace(
+        "replace_in_docx",
+        path=path,
+        find_len=len(find or ""),
+        replace_len=len(replace or ""),
+        commit_message=commit_message,
+    )
+
+    def transform(data: bytes) -> tuple[bytes | None, str]:
+        if not find:
+            raise ValueError("'find' is empty")
+        if find == replace:
+            return None, ""
+        return docx_replace(data, find, replace), "replaced 1 occurrence"
+
+    return _edit_document("replace_in_docx", path, "docx", commit_message, transform)
+
+
 PR_FOOTER = (
     "\n\n---\n"
     "Opened by the GRC Automation Agent. Every commit on this branch carries "
@@ -818,4 +1064,4 @@ READ_TOOLS = [
     read_github_file,
     get_file_section,
 ]
-WRITE_TOOLS = [replace_in_file, update_github_file]
+WRITE_TOOLS = [replace_in_file, update_github_file, update_excel_cells, replace_in_docx]

@@ -1,6 +1,6 @@
 # GRC Automation Agent
 
-A multi-agent system that reads and maintains GRC markdown documentation — risk registers, NIST 800-53 / AI RMF control mappings, OWASP LLM Top 10 status, incident logs — in a GitHub repository, using natural language. Use it from a Streamlit chat UI, or run it headless on a schedule.
+A multi-agent system that reads and maintains GRC documentation — markdown, Excel, Word and PDF: risk registers, NIST 800-53 / AI RMF control mappings, OWASP LLM Top 10 status, incident logs — in a GitHub repository, using natural language. Use it from a Streamlit chat UI, or run it headless on a schedule.
 
 Ask a question ("What risks are open or partially mitigated?") and it researches and reports. Give an instruction ("Mark R-008 as mitigated", or "ingest this audit report" with a PDF attached) and it plans the work, makes the edits on a session branch, has them independently reviewed, and opens a pull request. Every commit is auto-tagged with the relevant NIST control mapping.
 
@@ -31,13 +31,26 @@ All agents use `ChatAnthropic` with adaptive thinking and `AnthropicPromptCachin
 | Tool | Used by | Purpose |
 |---|---|---|
 | `list_repo_files(path)` | Researcher, Editor, Reviewer | Recursive ASCII file tree |
-| `search_repo_content(query, path_prefix)` | Researcher, Editor, Reviewer | Case-insensitive substring search across markdown files |
+| `search_repo_content(query, path_prefix)` | Researcher, Editor, Reviewer | Case-insensitive substring search across markdown, Excel, Word and PDF files |
 | `list_github_files(directory)` | Researcher, Editor, Reviewer | One-level directory listing |
 | `read_github_file(path)` | Researcher, Editor, Reviewer | Full contents of one file |
 | `get_file_section(path, section_header)` | Researcher, Editor, Reviewer | Body of one markdown section by heading |
 | `replace_in_file(path, find, replace, commit_message)` | Editor | Single-substring edit + commit (preferred) |
-| `update_github_file(path, content, commit_message)` | Editor | Create a file or rewrite it entirely + commit |
+| `update_github_file(path, content, commit_message)` | Editor | Create a text file or rewrite it entirely + commit |
+| `update_excel_cells(path, sheet, updates, commit_message)` | Editor | Set cells in an `.xlsx` sheet by address + commit |
+| `replace_in_docx(path, find, replace, commit_message)` | Editor | Replace text in a `.docx`, keeping formatting + commit |
 | `open_pull_request(title, body)` | Supervisor | Open, or update, the session's PR |
+
+### File formats
+
+| Format | Read & search | Edit |
+|---|---|---|
+| Markdown / text | As-is | `replace_in_file`, `update_github_file` |
+| Excel `.xlsx` | Each sheet rendered as a table with column letters and row numbers, so every value has a cell address (`F12`) | `update_excel_cells`: formulas, styles and other cells are preserved. Workbooks with charts or images are refused, because openpyxl would drop them on save. |
+| Word `.docx` | Headings as `#`, paragraphs and tables in document order | `replace_in_docx`: the match must be within one paragraph or cell; formatting is preserved; newlines append same-style paragraphs |
+| PDF | Extracted page text | Read-only |
+
+`documents.py` produces these renderings and performs the edits. Renderings are cached per git blob SHA. Legacy `.doc`/`.xls`, and creating new Excel or Word files, are not supported. New artifacts are created as markdown. You can upload all of these formats in the chat as source material.
 
 ## Change control
 
