@@ -14,9 +14,6 @@ __pycache__/
 .venv/
 venv/
 
-# uv
-uv.lock
-
 # OS
 .DS_Store
 Thumbs.db
@@ -30,3 +27,6 @@ Thumbs.db
 
 # Local task tracking
 tasks/
+
+# Agent audit logs (may contain commit messages and search queries)
+logs/
