@@ -1,0 +1,9 @@
+# The chat UI has no authentication and acts with the configured GitHub
+# token, so it only listens on the loopback interface. Do not change this
+# without putting an authenticating proxy in front of Streamlit.
+[server]
+address = "localhost"
+enableXsrfProtection = true
+
+[browser]
+gatherUsageStats = false

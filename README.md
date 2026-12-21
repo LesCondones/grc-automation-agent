@@ -64,7 +64,7 @@ All agents use `ChatAnthropic` with adaptive thinking and `AnthropicPromptCachin
 Requires Python 3.13+.
 
 ```bash
-uv sync          # or: pip install -e .
+uv sync --frozen   # exact versions from uv.lock
 cp .env.example .env
 ```
 
@@ -112,7 +112,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      - run: uv sync
+      - run: uv sync --frozen
       - run: uv run python run.py --weekly-review
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -124,4 +124,6 @@ jobs:
 ## Notes
 
 - `replace_in_file` requires the `find` string to match exactly once. `update_github_file` refuses to shrink an existing file by more than 50% unless the commit message contains `FULL REWRITE`, which guards against the model emitting a stub instead of the full file.
-- Tool calls from every agent are logged to stderr and `/tmp/grc_agent.log`, so you can audit which tools were actually invoked.
+- Tool calls from every agent are logged to stderr and to `logs/grc_agent.log`, so you can audit which tools were actually invoked. The log directory is owner-only (`0700`), rotates at 5 MB with 5 backups, and is gitignored. Set `GRC_AGENT_LOG_DIR` to put it somewhere else.
+- The chat UI has no login of its own. `.streamlit/config.toml` binds it to `localhost`, so only this machine can reach it. Don't expose it on a network without putting authentication in front of it, because whoever can reach it acts with your GitHub token.
+- Dependencies are locked in `uv.lock`; install with `uv sync --frozen` to get exactly the tested versions.

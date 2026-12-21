@@ -21,7 +21,8 @@ see their own earlier edits. Every commit message is augmented with a NIST
 trailer block before being sent to GitHub.
 
 Every tool call is logged to both stderr (visible in the terminal running
-Streamlit) and /tmp/grc_agent.log so we can verify which tools the model
+Streamlit) and to logs/grc_agent.log (owner-only, rotated; override the
+directory with GRC_AGENT_LOG_DIR) so we can verify which tools the model
 is actually invoking.
 """
 
@@ -36,6 +37,8 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from typing import TypedDict
 
 from dotenv import load_dotenv
@@ -80,11 +83,20 @@ def _cache_clear() -> None:
     _READ_CACHE.clear()
 
 
-_LOG_PATH = "/tmp/grc_agent.log"
+# Audit log of every tool call. The directory is created owner-only (0700):
+# that, not per-file modes, is what keeps rotated files private, since the
+# rotating handler creates new files with the process umask.
+_LOG_DIR = Path(
+    os.getenv("GRC_AGENT_LOG_DIR") or Path(__file__).resolve().parent / "logs"
+)
+_LOG_PATH = _LOG_DIR / "grc_agent.log"
 logger = logging.getLogger("grc_agent.tools")
 if not logger.handlers:
+    _LOG_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(_LOG_DIR, 0o700)  # mkdir's mode is masked by umask; enforce it
     logger.setLevel(logging.INFO)
-    fh = logging.FileHandler(_LOG_PATH)
+    fh = RotatingFileHandler(_LOG_PATH, maxBytes=5_000_000, backupCount=5)
+    os.chmod(_LOG_PATH, 0o600)
     fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     logger.addHandler(fh)
     logger.propagate = False
