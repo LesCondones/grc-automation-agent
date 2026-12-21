@@ -34,11 +34,12 @@ import re
 import sys
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import TypedDict
 
 from dotenv import load_dotenv
-from github import Github, GithubException, UnknownObjectException
+from github import Auth, Github, GithubException, UnknownObjectException
 from github.Repository import Repository
 from langchain_core.tools import tool
 from langgraph.config import get_config
@@ -133,7 +134,7 @@ def _env(name: str, default: str | None = None) -> str:
 def _repo() -> Repository:
     token = _env("GITHUB_TOKEN")
     repo_full = _env("GITHUB_REPO")
-    return Github(token).get_repo(repo_full)
+    return Github(auth=Auth.Token(token)).get_repo(repo_full)
 
 
 def _base_branch() -> str:
@@ -209,8 +210,12 @@ def _with_trailer(message: str) -> str:
 EDIT_TOOL_FOR = {"xlsx": "update_excel_cells", "docx": "replace_in_docx"}
 SEARCHABLE_EXTENSIONS = {"md"} | BINARY_DOC_EXTENSIONS
 
-# Blob SHA -> extracted rendering. Blobs are immutable, so this never goes stale.
-_EXTRACT_CACHE: dict[str, str] = {}
+# Blob SHA -> readable text of that blob (UTF-8, or the extracted rendering
+# for documents). Git blobs are content-addressed, so an entry can never go
+# stale: a changed file has a new SHA. The cap only bounds memory.
+_TEXT_CACHE: dict[str, str] = {}
+_TEXT_CACHE_MAX = 5000
+_SEARCH_FETCH_WORKERS = 8  # parallel blob downloads on a cold search
 
 
 def _file_bytes(repo: Repository, content_file) -> bytes:
@@ -221,15 +226,25 @@ def _file_bytes(repo: Repository, content_file) -> bytes:
     return base64.b64decode(repo.get_git_blob(content_file.sha).content)
 
 
+def _blob_text(path: str, sha: str, fetch: Callable[[], bytes]) -> str:
+    """Readable text of one blob, calling `fetch` for its bytes only on a miss."""
+    if sha not in _TEXT_CACHE:
+        data = fetch()
+        if file_ext(path) in BINARY_DOC_EXTENSIONS:
+            text = extract_text(path, data)
+        else:
+            text = data.decode("utf-8", errors="replace")
+        if len(_TEXT_CACHE) >= _TEXT_CACHE_MAX:
+            _TEXT_CACHE.clear()
+        _TEXT_CACHE[sha] = text
+    return _TEXT_CACHE[sha]
+
+
 def _render(repo: Repository, content_file) -> str:
-    """Readable text of a repo file: UTF-8 for text, extracted for documents."""
-    if file_ext(content_file.path) not in BINARY_DOC_EXTENSIONS:
-        return _file_bytes(repo, content_file).decode("utf-8", errors="replace")
-    if content_file.sha not in _EXTRACT_CACHE:
-        _EXTRACT_CACHE[content_file.sha] = extract_text(
-            content_file.path, _file_bytes(repo, content_file)
-        )
-    return _EXTRACT_CACHE[content_file.sha]
+    """Readable text of a file fetched with the contents API."""
+    return _blob_text(
+        content_file.path, content_file.sha, lambda: _file_bytes(repo, content_file)
+    )
 
 
 def _text_edit_guard(path: str) -> str | None:
@@ -667,34 +682,41 @@ def search_repo_content(query: str, path_prefix: str = "") -> str:
         return out
 
     prefix = (path_prefix or "").strip().strip("/")
-    doc_paths = [
-        e.path
-        for e in tree.tree
-        if e.type == "blob"
-        and file_ext(e.path) in SEARCHABLE_EXTENSIONS
-        and (not prefix or e.path == prefix or e.path.startswith(prefix + "/"))
-    ]
+    entries = sorted(
+        (
+            e
+            for e in tree.tree
+            if e.type == "blob"
+            and file_ext(e.path) in SEARCHABLE_EXTENSIONS
+            and (not prefix or e.path == prefix or e.path.startswith(prefix + "/"))
+        ),
+        key=lambda e: e.path,
+    )
 
-    if not doc_paths:
+    if not entries:
         out = f"(no searchable documents found under '{prefix or '<root>'}')"
         _trace_result("search_repo_content", out)
         return out
 
+    def load(entry) -> str | None:
+        fetch = lambda: base64.b64decode(repo.get_git_blob(entry.sha).content)  # noqa: E731
+        try:
+            return _blob_text(entry.path, entry.sha, fetch)
+        except GithubException:
+            return None
+
+    misses = sum(e.sha not in _TEXT_CACHE for e in entries)
+    with ThreadPoolExecutor(max_workers=_SEARCH_FETCH_WORKERS) as pool:
+        texts = list(pool.map(load, entries))
+
     matches: list[str] = []
-    files_scanned = 0
-    for path in sorted(doc_paths):
+    files_scanned = len(entries)
+    for entry, text in zip(entries, texts):
         if len(matches) >= 50:
             break
-        files_scanned += 1
-        try:
-            content_file = repo.get_contents(path, ref=branch)
-            if isinstance(content_file, list):
-                continue
-            text = _render(repo, content_file)
-        except GithubException:
+        if text is None or text.startswith("ERROR"):
             continue
-        if text.startswith("ERROR"):
-            continue
+        path = entry.path
         for lineno, line in enumerate(text.splitlines(), start=1):
             if q_lower in line.lower():
                 snippet = line.rstrip()
@@ -711,7 +733,10 @@ def search_repo_content(query: str, path_prefix: str = "") -> str:
     header = f"Found {len(matches)} match(es) for {q!r} across {files_scanned} document(s):\n"
     out = header + "\n".join(matches)
     _cache_set("search_repo_content", branch, query, path_prefix or "", result=out)
-    _trace_result("search_repo_content", f"OK matches={len(matches)}")
+    _trace_result(
+        "search_repo_content",
+        f"OK matches={len(matches)} blobs_fetched={misses} cached={len(entries) - misses}",
+    )
     return out
 
 

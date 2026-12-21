@@ -53,31 +53,15 @@ def _config() -> dict:
 
 
 def _build_llm(cfg: dict) -> ChatAnthropic:
-    """Construct ChatAnthropic with adaptive thinking + effort.
-
-    Falls back to a vanilla constructor if this langchain-anthropic build
-    doesn't yet accept the adaptive thinking / effort arguments.
-    """
-    base_kwargs: dict = {
-        "model": cfg["model"],
-        "max_tokens": cfg["max_tokens"],
-        "api_key": os.getenv("ANTHROPIC_API_KEY"),
-    }
-    try:
-        return ChatAnthropic(
-            **base_kwargs,
-            temperature=1,
-            thinking={"type": "adaptive"},
-            model_kwargs={"output_config": {"effort": cfg["effort"]}},
-        )
-    except TypeError as e:
-        print(
-            f"[AGENT] adaptive thinking/effort not accepted by this "
-            f"langchain-anthropic build ({e}); falling back.",
-            file=sys.stderr,
-            flush=True,
-        )
-        return ChatAnthropic(**base_kwargs, temperature=0)
+    """Construct ChatAnthropic with adaptive thinking and the configured effort."""
+    return ChatAnthropic(
+        model=cfg["model"],
+        max_tokens=cfg["max_tokens"],
+        api_key=os.getenv("ANTHROPIC_API_KEY"),
+        temperature=1,
+        thinking={"type": "adaptive"},
+        effort=cfg["effort"],
+    )
 
 
 @lru_cache(maxsize=1)
