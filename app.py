@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import json
-import uuid
+import re
 
 import streamlit as st
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from agent import build_agent, runtime_info
+from agent import new_session, runtime_info, stream_turn
 from documents import extract_text
 
 MAX_UPLOAD_CHARS = 60_000  # guard against blowing the context window
@@ -28,12 +27,25 @@ TOOL_RESULT_LANG = {
     "list_github_files": "text",
     "search_repo_content": "text",
     "update_github_file": "text",
+    "delegate_research": "markdown",
+    "delegate_edit": "markdown",
+    "delegate_review": "markdown",
 }
+
+TODO_ICONS = {"completed": "✅", "in_progress": "🔄", "pending": "⬜"}
+PR_URL_RE = re.compile(r"https://\S+/pull/\d+")
+
+
+def _start_session() -> None:
+    thread_id, work_branch = new_session()
+    st.session_state.thread_id = thread_id
+    st.session_state.work_branch = work_branch
+    st.session_state.pr_url = None
 
 
 def _init_state() -> None:
     if "thread_id" not in st.session_state:
-        st.session_state.thread_id = str(uuid.uuid4())
+        _start_session()
     if "display_messages" not in st.session_state:
         st.session_state.display_messages = []
     if "uploaded_docs" not in st.session_state:
@@ -53,21 +65,27 @@ def _sidebar() -> None:
         st.markdown(
             f"""
 - **Repo:** `{info['repo']}`
-- **Branch:** `{info['branch']}`
+- **Base branch:** `{info['branch']}`
+- **Work branch:** `{st.session_state.work_branch}`
 - **Model:** `{info['model']}` (Anthropic API)
 - **Effort:** `{info['effort']}` · **Max tokens:** `{info['max_tokens']}`
 - **Prompt cache:** `{info['cache_ttl']}` TTL
-- **Session:** `{st.session_state.thread_id[:8]}`
 """
         )
+        if st.session_state.pr_url:
+            st.link_button(
+                "Review pull request", st.session_state.pr_url, use_container_width=True
+            )
         st.divider()
         st.caption(
-            "Commits are written directly to the branch above. "
-            "Every commit message is auto-tagged with NIST 800-53 CM-3, "
-            "CA-7, and AI RMF MANAGE 2.4."
+            "A supervisor plans each request and delegates to Researcher, "
+            "Editor and Reviewer sub-agents. Edits are committed to the work "
+            "branch and proposed to the base branch as a pull request; nothing "
+            "reaches the base branch until you merge it. Every commit is "
+            "auto-tagged with NIST 800-53 CM-3, CA-7, and AI RMF MANAGE 2.4."
         )
         if st.button("New session", use_container_width=True):
-            st.session_state.thread_id = str(uuid.uuid4())
+            _start_session()
             st.session_state.display_messages = []
             st.session_state.uploaded_docs = {}
             st.session_state.pending_doc_context = {}
@@ -132,25 +150,6 @@ def _document_uploader() -> None:
             st.rerun()
 
 
-def _extract_text(content) -> str:
-    """Return only the visible text from an AIMessage.content payload.
-
-    With extended thinking enabled, content is a list of blocks like
-    [{"type": "thinking", ...}, {"type": "text", "text": "..."}].
-    """
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
-                parts.append(block.get("text", ""))
-            elif isinstance(block, str):
-                parts.append(block)
-        return "".join(parts)
-    return str(content) if content else ""
-
-
 def _args_preview(args: dict) -> str:
     parts = []
     for k, v in args.items():
@@ -168,31 +167,40 @@ def _format_args(args: dict) -> str:
         return str(args)
 
 
-def _render_tool_result(container, name: str, args: dict, result: str) -> None:
+def _render_tool_result(container, call: dict) -> None:
     """Render a completed tool call as a collapsed breadcrumb.
 
-    The raw tool output and call args are tucked inside an expander so the
-    model's reply is the primary thing the user sees. Click the expander
-    label to view the raw output for verification.
+    Sub-agent calls are indented and labelled with their role so the user
+    can follow the delegation. The raw tool output and call args are tucked
+    inside an expander so the model's reply stays the primary view.
     """
-    label = f"↳ called `{name}({_args_preview(args)})`"
+    name, args, role = call["name"], call["args"], call.get("role", "supervisor")
+    if role == "supervisor":
+        label = f"↳ `{name}({_args_preview(args)})`"
+    else:
+        label = f"  ↳ **{role}** · `{name}({_args_preview(args)})`"
     with container.expander(label, expanded=False):
-        st.code(result, language=TOOL_RESULT_LANG.get(name, "text"))
+        st.code(call["result"], language=TOOL_RESULT_LANG.get(name, "text"))
         st.caption("Call args:")
         st.code(_format_args(args), language="json")
+
+
+def _todos_markdown(todos: list[dict]) -> str:
+    lines = [
+        f"{TODO_ICONS.get(t.get('status'), '⬜')} {t.get('content', '')}"
+        for t in todos
+    ]
+    return "**Plan**\n\n" + "  \n".join(lines)
 
 
 def _render_history() -> None:
     for msg in st.session_state.display_messages:
         with st.chat_message(msg["role"]):
             if msg["role"] == "assistant":
+                if msg.get("todos"):
+                    st.markdown(_todos_markdown(msg["todos"]))
                 for call in msg.get("tool_calls", []):
-                    _render_tool_result(
-                        st,
-                        call["name"],
-                        call["args"],
-                        call["result"],
-                    )
+                    _render_tool_result(st, call)
             if msg.get("content"):
                 st.markdown(msg["content"])
             attached = msg.get("attached_docs")
@@ -224,48 +232,35 @@ def _run_turn(user_input: str) -> None:
         if attached:
             st.caption("📎 attached: " + ", ".join(f"`{n}`" for n in attached))
 
-    agent = build_agent()
-    config = {"configurable": {"thread_id": st.session_state.thread_id}}
-
-    assistant_record = {"role": "assistant", "content": "", "tool_calls": []}
-    pending_calls: dict[str, dict] = {}
+    assistant_record = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [],
+        "todos": [],
+    }
 
     with st.chat_message("assistant"):
+        todo_box = st.empty()  # re-rendered in place as the plan progresses
         live_container = st.container()
         try:
-            for chunk in agent.stream(
-                {"messages": [HumanMessage(content=message_content)]},
-                config=config,
-                stream_mode="updates",
+            for event in stream_turn(
+                message_content,
+                thread_id=st.session_state.thread_id,
+                work_branch=st.session_state.work_branch,
             ):
-                for node_name, node_state in chunk.items():
-                    for m in node_state.get("messages", []):
-                        if isinstance(m, AIMessage):
-                            for call in getattr(m, "tool_calls", []) or []:
-                                args = call.get("args", {}) or {}
-                                pending_calls[call["id"]] = {
-                                    "name": call["name"],
-                                    "args": args,
-                                }
-                            text = _extract_text(m.content)
-                            if text:
-                                assistant_record["content"] = text
-                        elif isinstance(m, ToolMessage):
-                            call_id = getattr(m, "tool_call_id", None)
-                            meta = pending_calls.pop(call_id, None)
-                            name = meta["name"] if meta else "tool"
-                            args = meta["args"] if meta else {}
-                            result = _extract_text(m.content) or (
-                                m.content if isinstance(m.content, str) else str(m.content)
-                            )
-                            assistant_record["tool_calls"].append(
-                                {
-                                    "name": name,
-                                    "args": args,
-                                    "result": result,
-                                }
-                            )
-                            _render_tool_result(live_container, name, args, result)
+                if event["type"] == "todos":
+                    assistant_record["todos"] = event["todos"]
+                    todo_box.markdown(_todos_markdown(event["todos"]))
+                elif event["type"] == "reply":
+                    assistant_record["content"] = event["text"]
+                elif event["type"] == "tool":
+                    call = {k: event[k] for k in ("role", "name", "args", "result")}
+                    assistant_record["tool_calls"].append(call)
+                    _render_tool_result(live_container, call)
+                    if call["name"] == "open_pull_request" and call["result"].startswith("OK:"):
+                        match = PR_URL_RE.search(call["result"])
+                        if match:
+                            st.session_state.pr_url = match.group(0)
             if assistant_record["content"]:
                 live_container.markdown(assistant_record["content"])
         except Exception as e:
@@ -274,6 +269,10 @@ def _run_turn(user_input: str) -> None:
             assistant_record["content"] = error_msg
 
     st.session_state.display_messages.append(assistant_record)
+    if st.session_state.pr_url and any(
+        c["name"] == "open_pull_request" for c in assistant_record["tool_calls"]
+    ):
+        st.rerun()  # refresh the sidebar so the PR button appears
 
 
 def main() -> None:
